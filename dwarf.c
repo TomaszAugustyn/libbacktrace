@@ -938,6 +938,24 @@ read_address (struct dwarf_buf *buf, int addrsize)
     }
 }
 
+/* Return whether ADDRESS, an address as it appears in the debug info
+   of a linked file, is a value that a linker stores in place of the
+   address of a section that it discarded: 0 for GNU ld, gold and
+   lld, 1 for GNU ld and lld in .debug_ranges, and -1 or -2 for lld
+   when it is told to use them.  */
+
+static int
+is_discarded_section_address (uint64_t address, int addrsize)
+{
+  uint64_t highest;
+
+  if (addrsize >= 8)
+    highest = ~ (uint64_t) 0;
+  else
+    highest = ((uint64_t) 1 << (addrsize * 8)) - 1;
+  return address <= 1 || address >= highest - 1;
+}
+
 /* Return whether a value is the highest possible address, given the
    address size.  */
 
@@ -2477,11 +2495,49 @@ add_ranges_from_rnglists (
   return 1;
 }
 
+/* The data that add_ranges passes to add_code_range.  */
+
+struct add_code_range_data
+{
+  /* The function to call for a range of code.  */
+  int (*add_range) (struct backtrace_state *state, void *rdata,
+		    uintptr_t lowpc, uintptr_t highpc,
+		    backtrace_error_callback error_callback, void *data,
+		    void *vec);
+  /* The RDATA argument to pass to it.  */
+  void *rdata;
+  /* Address 0 of the file with the base address added.  */
+  uintptr_t zero;
+};
+
+/* Call the ADD_RANGE function of add_ranges for a range, unless the
+   range was left behind by a discarded section.  The debug info for
+   a discarded section remains in the file, with a fixed value where
+   the address of the section was.  Such a range is not code.  In a
+   position-independent file it starts at the base address, and the
+   range of a long function extends over the code at the start of the
+   file.  */
+
+static int
+add_code_range (struct backtrace_state *state, void *rdata,
+		uintptr_t lowpc, uintptr_t highpc,
+		backtrace_error_callback error_callback, void *data,
+		void *vec)
+{
+  struct add_code_range_data *crdata = (struct add_code_range_data *) rdata;
+
+  if (starts_at_discarded_section (lowpc, crdata->zero))
+    return 1;
+  return crdata->add_range (state, crdata->rdata, lowpc, highpc,
+			    error_callback, data, vec);
+}
+
 /* Call ADD_RANGE for each lowpc/highpc pair in PCRANGE.  RDATA is
    passed to ADD_RANGE, and is either a struct unit * or a struct
    function *.  VEC is the vector we are adding ranges to, and is
    either a struct unit_addrs_vector * or a struct function_vector *.
-   Returns 1 on success, 0 on error.  */
+   Ranges of discarded sections are skipped.  Returns 1 on success, 0
+   on error.  */
 
 static int
 add_ranges (struct backtrace_state *state,
@@ -2496,10 +2552,16 @@ add_ranges (struct backtrace_state *state,
 	    backtrace_error_callback error_callback, void *data,
 	    void *vec)
 {
+  struct add_code_range_data crdata;
+
+  crdata.add_range = add_range;
+  crdata.rdata = rdata;
+  crdata.zero = libbacktrace_add_base ((uintptr_t) 0, base_address);
+
   if (pcrange->have_lowpc && pcrange->have_highpc)
     return add_low_high_range (state, dwarf_sections, base_address,
-			       is_bigendian, u, pcrange, add_range, rdata,
-			       error_callback, data, vec);
+			       is_bigendian, u, pcrange, add_code_range,
+			       &crdata, error_callback, data, vec);
 
   if (!pcrange->have_ranges)
     {
@@ -2509,12 +2571,14 @@ add_ranges (struct backtrace_state *state,
 
   if (u->version < 5)
     return add_ranges_from_ranges (state, dwarf_sections, base_address,
-				   is_bigendian, u, base, pcrange, add_range,
-				   rdata, error_callback, data, vec);
+				   is_bigendian, u, base, pcrange,
+				   add_code_range, &crdata, error_callback,
+				   data, vec);
   else
     return add_ranges_from_rnglists (state, dwarf_sections, base_address,
-				     is_bigendian, u, base, pcrange, add_range,
-				     rdata, error_callback, data, vec);
+				     is_bigendian, u, base, pcrange,
+				     add_code_range, &crdata, error_callback,
+				     data, vec);
 }
 
 /* Find the address range covered by a compilation unit, reading from
@@ -3328,9 +3392,11 @@ read_line_program (struct backtrace_state *state, struct dwarf_data *ddata,
   const char *filename;
   int lineno;
   unsigned int disc;
+  int discarded;
 
   address = 0;
   op_index = 0;
+  discarded = 0;
   if (hdr->filenames_count > 1)
     reset_filename = hdr->filenames[1];
   else
@@ -3354,8 +3420,9 @@ read_line_program (struct backtrace_state *state, struct dwarf_data *ddata,
 		      / hdr->max_ops_per_insn);
 	  op_index = (op_index + advance) % hdr->max_ops_per_insn;
 	  lineno += hdr->line_base + (int) (op % hdr->line_range);
-	  add_line (state, ddata, address, filename, lineno, disc,
-		    line_buf->error_callback, line_buf->data, vec);
+	  if (!discarded)
+	    add_line (state, ddata, address, filename, lineno, disc,
+		      line_buf->error_callback, line_buf->data, vec);
 	  disc = 0;
 	}
       else if (op == DW_LNS_extended_op)
@@ -3372,12 +3439,20 @@ read_line_program (struct backtrace_state *state, struct dwarf_data *ddata,
 		 compilation unit.  */
 	      address = 0;
 	      op_index = 0;
+	      discarded = 0;
 	      filename = reset_filename;
 	      lineno = 1;
 	      disc = 0;
 	      break;
 	    case DW_LNE_set_address:
 	      address = read_address (line_buf, hdr->addrsize);
+	      /* A sequence for a discarded section starts at a fixed
+		 value.  Its lines are not lines of code: in a
+		 position-independent file they would be sorted
+		 between the lines of the code at the start of the
+		 file.  Skip them until the sequence ends.  */
+	      discarded = is_discarded_section_address (address,
+							hdr->addrsize);
 	      break;
 	    case DW_LNE_define_file:
 	      {
@@ -3443,8 +3518,9 @@ read_line_program (struct backtrace_state *state, struct dwarf_data *ddata,
 	  switch (op)
 	    {
 	    case DW_LNS_copy:
-	      add_line (state, ddata, address, filename, lineno, disc,
-			line_buf->error_callback, line_buf->data, vec);
+	      if (!discarded)
+		add_line (state, ddata, address, filename, lineno, disc,
+			  line_buf->error_callback, line_buf->data, vec);
 	      disc = 0;
 	      break;
 	    case DW_LNS_advance_pc:
