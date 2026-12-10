@@ -243,6 +243,26 @@ f13 (int f1line, int f2line)
   check ("test2", 1, all, f2line, "f12", "mdtest.c", &data.bdata.failed);
   check ("test2", 2, all, f1line, "test2", "mdtest.c", &data.bdata.failed);
 
+  if (!data.bdata.failed)
+    {
+      /* This assumes a particular pattern for the definitions of test2
+	 and f12, above.  */
+      if (data.mdall[1].decl_lineno != f2line - 2)
+	{
+	  fprintf (stderr,
+		   "test2: incorrect f12 decl_lineno; got %d, expected %d\n",
+		   data.mdall[1].decl_lineno, f2line - 2);
+	  data.bdata.failed = 1;
+	}
+      if (data.mdall[2].decl_lineno != f1line - 2)
+	{
+	  fprintf (stderr,
+		   "test2: incorrect test2 decl_lineno; got %d, expected %d\n",
+		   data.mdall[2].decl_lineno, f1line - 2);
+	  data.bdata.failed = 1;
+	}
+    }
+
   printf ("%s: backtrace_full inline\n", data.bdata.failed ? "FAIL" : "PASS");
 
   if (data.bdata.failed)
